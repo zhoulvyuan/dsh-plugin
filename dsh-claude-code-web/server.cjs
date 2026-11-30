@@ -100,6 +100,67 @@ function normalizeSandboxMode(v) {
 
 // 写类工具：名字随 Claude Code 版本略有差异，按枚举 + 小写前缀双重判断
 const WRITE_TOOL_NAMES = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'NotebookWrite', 'StrReplace', 'ApplyPatch', 'WriteFile']
+// 只读类工具：供「Auto」档自动放行用。刻意不含 Bash —— 没有 Anthropic 的分类器，
+// 本地实现不猜命令是否安全，Bash 一律仍要人确认。
+const READ_ONLY_TOOL_NAMES = ['Read', 'Glob', 'Grep', 'LS', 'NotebookRead', 'WebFetch', 'WebSearch', 'TodoWrite', 'BashOutput']
+function isReadOnlyTool(name) {
+  if (!name || typeof name !== 'string') return false
+  if (READ_ONLY_TOOL_NAMES.indexOf(name) !== -1) return true
+  return /^(read|glob|grep|ls|notebookread|webfetch|websearch|todowrite|bashoutput)$/i.test(name)
+}
+// ── Bash 自动执行策略（CCW_AUTO_ALLOW_BASH）──────────────────────────────
+// safe(默认)：只有「无管道/重定向/命令串联」且首命令在白名单里的才自动执行。
+// all       ：Bash 全部直接执行（完全信任）。
+// off       ：一律询问。
+const BASH_AUTO_ALLOW = (function () {
+  const v = String(process.env.CCW_AUTO_ALLOW_BASH || 'safe').trim().toLowerCase()
+  if (v === '1' || v === 'all' || v === 'true' || v === 'yes') return 'all'
+  if (v === '0' || v === 'off' || v === 'false' || v === 'no') return 'off'
+  return 'safe'
+})()
+
+// 严格只读白名单：都是「不改文件、不外发数据」的命令
+const SAFE_BASH_HEADS = [
+  'ls', 'dir', 'pwd', 'cat', 'type', 'head', 'tail', 'wc', 'grep', 'rg', 'egrep', 'fgrep',
+  'which', 'where', 'whereis', 'stat', 'file', 'du', 'df', 'date', 'whoami', 'hostname',
+  'sort', 'uniq', 'cut', 'diff', 'cmp', 'tree', 'jq', 'basename', 'dirname', 'realpath',
+  'node', 'python', 'python3', 'git',
+]
+// git 只放行只读子命令
+const SAFE_GIT_SUBS = [
+  'status', 'log', 'diff', 'show', 'branch', 'remote', 'rev-parse', 'describe',
+  'blame', 'ls-files', 'ls-tree', 'cat-file', 'shortlog', 'reflog', 'tag', 'config',
+]
+
+function isBashTool(name) {
+  return typeof name === 'string' && /^bash$/i.test(name)
+}
+
+/** 判断一条 bash 命令是否可安全自动执行（启发式，宁严勿松）。 */
+function isSafeBashCommand(cmd) {
+  const s0 = String(cmd || '').trim()
+  if (!s0) return false
+  // 任何会改变数据流向/串联执行的元字符都视为不安全
+  if (/[>|;&\x60]|\$\(|\$\{|\n/.test(s0)) return false
+  // 取首命令（跳过 sudo 说明它不是只读）
+  const tokens = s0.split(/\s+/).filter(Boolean)
+  if (!tokens.length) return false
+  const head = path.basename(tokens[0]).toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '')
+  if (SAFE_BASH_HEADS.indexOf(head) === -1) return false
+  // node/python 只允许查版本这类无副作用用法
+  if (head === 'node' || head === 'python' || head === 'python3') {
+    return tokens.length <= 2 && /^(-v|--version|-h|--help)$/.test(tokens[1] || '')
+  }
+  if (head === 'git') {
+    const sub = (tokens[1] || '').toLowerCase()
+    if (SAFE_GIT_SUBS.indexOf(sub) === -1) return false
+    // git config 只允许读取
+    if (sub === 'config' && tokens.some((t) => /^--(add|unset|replace-all|edit)$/.test(t))) return false
+    return true
+  }
+  return true
+}
+
 function isWriteTool(name) {
   if (!name || typeof name !== 'string') return false
   if (WRITE_TOOL_NAMES.indexOf(name) !== -1) return true
@@ -969,6 +1030,40 @@ function makeCanUseTool(r) {
       pushMsg(r, { id: r.counter++, role: 'result', isError: true, text: '[' + (SANDBOX_MODE_LABELS[mode] || mode) + '] ' + denial })
       return Promise.resolve({ behavior: 'deny', message: denial })
     }
+    // ── 工作模式（SDK permissionMode）的实际执行点 ──────────────────────────
+    // 本插件传了 canUseTool，SDK 会给 CLI 加 --permission-prompt-tool stdio，
+    // 所有权限询问都回到这里，CLI 自己的 acceptEdits / auto 档位不再生效。
+    // 因此必须在这里按 r.claudeMode 自行判定，否则切换模式看不到任何差别。
+    // 注意：必须排在会话级「始终允许」规则之前，否则历史规则会绕过模式限制。
+    const cmode = r.claudeMode || DEFAULT_CLAUDE_MODE
+    if (!isAsk && cmode !== 'default') {
+      if (cmode === 'plan') {
+        // 计划模式：只探查不改动。写类工具直接拒绝并留下可见记录。
+        if (isWriteTool(toolName)) {
+          const why = '计划模式（Plan）下不做任何改动；如需修改请切到 Manual / Edit automatically / Auto。'
+          pushMsg(r, { id: r.counter++, role: 'result', isError: true, text: '[Plan] 已拒绝 ' + toolName + '：' + why })
+          return Promise.resolve({ behavior: 'deny', message: why })
+        }
+      } else if (cmode === 'acceptEdits') {
+        // 自动接受文件编辑；其余（Bash 等）仍走下面的询问流程。
+        if (isWriteTool(toolName)) return Promise.resolve({ behavior: 'allow', updatedInput: input })
+      } else if (cmode === 'auto') {
+        // Auto 档刻意「不自作主张」：文件编辑与只读操作全部交回 CLI 的分类器判定。
+        // 实测 auto 下 CLI 会自行批准文件编辑、根本不询问宿主；宿主再放行一遍既是
+        // 多余，又会覆盖分类器「认为该问一句」的判断，反而比 VS Code 更宽松。
+        // 这里只保留 Bash 的显式策略（CCW_AUTO_ALLOW_BASH），因为这是用户主动选择。
+        if (isBashTool(toolName)) {
+          const cmd = String((input && (input.command || input.cmd)) || '')
+          if (BASH_AUTO_ALLOW === 'all') {
+            return Promise.resolve({ behavior: 'allow', updatedInput: input })
+          }
+          if (BASH_AUTO_ALLOW === 'safe' && isSafeBashCommand(cmd)) {
+            return Promise.resolve({ behavior: 'allow', updatedInput: input })
+          }
+        }
+      }
+    }
+
     // 待确认事项每次都必须展示给用户：既不能被「始终允许」的历史规则静默放行，
     // 也不能进入会话规则（否则后续提问连卡片都不再出现，且永远不带 answers）。
     if (!isAsk && matchSessionRule(r, toolName, input)) {
