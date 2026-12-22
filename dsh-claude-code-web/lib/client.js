@@ -148,11 +148,75 @@ const CLAUDE_EFFORT_LABEL = CLAUDE_EFFORTS.reduce(function (m, x) { m[x.id] = x.
         } catch (_) {}
       }
     }
+    // ── 谁显示工作台：独立窗口存活判定 ──────────────────────────────────────
+    // 两条互补信号：
+    //   1) window.open 返回的窗口句柄（原生独立窗口）——handle.closed 与页面定时器无关，
+    //      是「窗口真的关了」的唯一可靠依据；
+    //   2) BroadcastChannel 心跳（系统浏览器兜底路径拿不到句柄，只能靠它）。
+    // 心跳超时**不再**把面板弹回主窗口：窗口可能只是被遮挡、最小化或切到了别的空间，
+    // 页面定时器被节流/冻结而已，误弹会突然盖住宿主界面。超时只把状态标成「未知」，
+    // 在侧边栏按钮上给一个不打扰的提示，由用户决定要不要把工作台拿回主窗口。
+    const HEARTBEAT_TIMEOUT_MS = 8000;
+    const detachedHandles = new Set();
+    let handleBacked = false;     // 当前独立窗口会话是否有句柄可核实
+    let userMain = false;         // 用户在独立窗口存在期间主动打开了主窗口面板
+    let autoHidden = false;       // 面板是被独立窗口逻辑收起的（不是用户关的）
+    let detachUnknown = false;    // 心跳超时且没有句柄可核实
+    let ignoreHeartbeats = false; // 独立窗口已判定「离开」：同一会话的残留心跳不再生效
+    let detachAliveTimer = null;  // 独立页侧的心跳定时器
+    function stopDetachHeartbeat() {
+      if (detachAliveTimer) { clearInterval(detachAliveTimer); detachAliveTimer = null; }
+    }
+    const hintListeners = new Set();
+    const subscribeDetachHint = (l) => { hintListeners.add(l); return () => { hintListeners.delete(l); }; };
+    const getDetachHint = () => detachUnknown;
+    const useDetachHint = () => React.useSyncExternalStore(subscribeDetachHint, getDetachHint);
+    function setDetachUnknown(v) {
+      if (detachUnknown === v) return;
+      detachUnknown = v;
+      for (const l of [...hintListeners]) l();
+    }
+    // 用户显式开/关主窗口面板：之后不再被心跳自动收起；被用户关掉的面板也不会被自动弹回。
+    function userSetOpen(v) {
+      userMain = !!v;
+      autoHidden = false;
+      setDetachUnknown(false);
+      setOpen(v);
+    }
+    // 独立窗口逻辑驱动的显隐：只有「我们收起的」才会在窗口关闭时还回去。
+    function autoSetOpen(v) {
+      if (panelOpen === v) return;
+      autoHidden = v === false;
+      setOpen(v);
+    }
+    // 清理已关闭的句柄，返回仍然打开的句柄数。
+    function pruneDetachedHandles() {
+      for (const h of [...detachedHandles]) {
+        let closed = true;
+        try { closed = !h || h.closed === true; } catch (_) { closed = true; }
+        if (closed) detachedHandles.delete(h);
+      }
+      return detachedHandles.size;
+    }
+
     function openDetachedWindow() {
       const target = detachedWindowUrl();
       let opened = null;
       try { opened = window.open(target, "_blank"); } catch (_) { opened = null; }
-      if (opened) return;
+      if (opened) {
+        // 记下句柄：之后用 handle.closed 判定真实关闭，不再只靠心跳。
+        try { detachedHandles.add(opened); } catch (_) {}
+        handleBacked = true;
+        userMain = false;
+        ignoreHeartbeats = false;
+        setDetachUnknown(false);
+        return;
+      }
+      // 拿不到句柄（宿主 deny、走系统浏览器）：退回心跳判定。
+      handleBacked = pruneDetachedHandles() > 0;
+      userMain = false;
+      ignoreHeartbeats = false;
+      setDetachUnknown(false);
       // 宿主拒绝应用内开窗（DSH Desktop 一律 deny）：交给宿主半部用系统默认浏览器打开。
       // 不能把 target 传下去：桌面壳里 document 的 origin 是 dsh-app://app，系统浏览器
       // 不认识这个协议；改由宿主半部按请求 Host 构造真实 http 地址。
@@ -173,6 +237,10 @@ const CLAUDE_EFFORT_LABEL = CLAUDE_EFFORTS.reduce(function (m, x) { m[x.id] = x.
       detachBroadcast("detached-closed");
     }
     function returnToMain() {
+      // 先停心跳并明确告诉主窗口「用户要把工作台拿回去」：即使这个窗口关不掉（少数桌面壳
+      // 拒绝脚本关窗），主窗口也要立刻把面板拿回去，不再等句柄核实。
+      stopDetachHeartbeat();
+      detachBroadcast("detached-return");
       broadcastDetachedClosed();
       try { if (window.opener && !window.opener.closed) window.opener.focus(); } catch (_) {}
       try { window.close(); } catch (_) {}
@@ -249,6 +317,8 @@ body[data-ds-dark-theme] .ccw-toggle { --ccw-toggle-accent:#E08A6D; --ccw-toggle
 .ccw-toggle-active, .ccw-toggle-active:hover { background:var(--ccw-toggle-soft); color:var(--ccw-toggle-accent); }
 .ccw-toggle-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .ccw-toggle[data-icon-only] { flex:none; justify-content:center; width:36px; height:36px; padding:0; }
+.ccw-toggle { position:relative; }
+.ccw-toggle-dot { position:absolute; top:5px; right:5px; width:8px; height:8px; border-radius:50%; background:var(--ccw-toggle-accent); pointer-events:none; }
 .ccw-topbar { display:flex; align-items:center; gap:8px; padding:6px 10px; border-bottom:1px solid var(--ccw-border); flex:none; }
 .ccw-body { flex:1; display:flex; min-height:0; }
 .ccw-sidebar { flex:none; overflow-y:auto; border-right:1px solid var(--ccw-border); padding:8px; }
@@ -2606,7 +2676,7 @@ body[data-ds-dark-theme] .ccw-toggle { --ccw-toggle-accent:#E08A6D; --ccw-toggle
         function onKey(e) {
           if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.key === "c" || e.key === "C")) {
             e.preventDefault();
-            setOpen(!panelOpen);
+            userSetOpen(!panelOpen);
           }
         }
         window.addEventListener("keydown", onKey);
@@ -3163,7 +3233,7 @@ body[data-ds-dark-theme] .ccw-toggle { --ccw-toggle-accent:#E08A6D; --ccw-toggle
               setMinimized(true);
             } }, React.createElement(CcwIcon, { name: "minus" })),
             React.createElement("button", { className: "ccw-iconbtn", title: maximized ? "还原窗口" : "最大化窗口", "aria-label": maximized ? "还原窗口" : "最大化窗口", onClick: toggleMaximize }, React.createElement(CcwIcon, { name: maximized ? "restore" : "square" })),
-            React.createElement("button", { className: "ccw-iconbtn", title: "关闭", "aria-label": "关闭", onClick: () => setOpen(false) }, React.createElement(CcwIcon, { name: "x" })),
+            React.createElement("button", { className: "ccw-iconbtn", title: "关闭", "aria-label": "关闭", onClick: () => userSetOpen(false) }, React.createElement(CcwIcon, { name: "x" })),
           ),
         ),
         maximized ? null : React.createElement("div", { className: "ccw-resize-se", onPointerDown: beginPanelResize, title: "拖拽调整面板尺寸" }),
@@ -3552,6 +3622,7 @@ body[data-ds-dark-theme] .ccw-toggle { --ccw-toggle-accent:#E08A6D; --ccw-toggle
     // 与 Alt+C 兜底，避免把相邻的原生条目挤成省略号。
     function ClaudeCodeToggle(props) {
       const open = usePanelOpen();
+      const hint = useDetachHint();
       const wide = !!props.wide;
       const anchorRef = React.useRef(null);
       const [roomy, setRoomy] = React.useState(false);
@@ -3571,13 +3642,17 @@ body[data-ds-dark-theme] .ccw-toggle { --ccw-toggle-accent:#E08A6D; --ccw-toggle
         ref: anchorRef,
         type: "button",
         className: "ccw-toggle" + (open ? " ccw-toggle-active" : ""),
-        title: "Claude Code 工作台（Alt+C 开关）",
+        title: hint
+          ? "独立窗口状态未知：它可能只是被遮挡、最小化或切到了别的空间。点这里把工作台拿回主窗口"
+          : "Claude Code 工作台（Alt+C 开关）",
         "aria-label": "Claude Code 工作台",
         "aria-pressed": open,
         "data-icon-only": labelled ? undefined : "true",
         "data-window-no-drag": true,
-        onClick: () => setOpen(!open),
-      }, React.createElement(ClaudeLogo, { size: labelled ? 16 : 18 }), labelled ? React.createElement("span", { className: "ccw-toggle-label" }, "Claude Code") : null);
+        onClick: () => userSetOpen(!open),
+      }, React.createElement(ClaudeLogo, { size: labelled ? 16 : 18 }), labelled ? React.createElement("span", { className: "ccw-toggle-label" }, "Claude Code") : null,
+        // 独立窗口状态未知时给一个不打扰的角标：心跳超时但窗口可能还开着，不自动弹回面板。
+        hint ? React.createElement("span", { className: "ccw-toggle-dot", "aria-hidden": true }) : null);
     }
 
     // ------------------------------------------------------------------
@@ -3600,33 +3675,83 @@ body[data-ds-dark-theme] .ccw-toggle { --ccw-toggle-accent:#E08A6D; --ccw-toggle
       }, "dsh-claude-code-web: slot registrations");
 
       // 独立窗口与主窗口之间只传状态，不传数据：同源 BroadcastChannel，发送方不会收到自己的消息。
-      // 独立页每 2s 发一次心跳；主窗口收到第一次就绪广播才收起自己的面板，窗口关闭（或崩溃、
-      // 心跳超时）再把面板还回主窗口。这样即使窗口没起来、被拦截、或强杀，面板都不会丢。
+      // 独立页每 2s 发一次心跳；主窗口收到第一次就绪广播才收起自己的面板。面板只在独立窗口
+      // **真的关闭**时还回主窗口：优先看 window.open 的句柄（handle.closed），没有句柄时才
+      // 认显式的 detached-closed。心跳超时只标「未知」，不弹面板——窗口多半只是被遮挡或切到
+      // 了别的空间，误弹会突然盖住宿主界面。
       if (detachChannel) {
         ctx.effect(() => {
           const channel = detachChannel;
-          let detachedOpen = false;
+          let detachAlive = false;
           let lastAlive = 0;
+          let closeCheck = null;
+
+          function onDetachedGone() {
+            detachAlive = false;
+            handleBacked = false;
+            userMain = false;
+            ignoreHeartbeats = true;
+            detachedHandles.clear();
+            setDetachUnknown(false);
+            // 只有被我们收起的面板才还回去；用户自己关掉的不再弹回。
+            if (autoHidden) autoSetOpen(true);
+          }
+          // 显式离开信号后留一点时间让 window.close() 生效，再按句柄核实。
+          function verifyClosedByHandle() {
+            if (closeCheck) { clearTimeout(closeCheck); closeCheck = null; }
+            closeCheck = setTimeout(function () {
+              closeCheck = null;
+              if (pruneDetachedHandles() === 0) onDetachedGone();
+            }, 400);
+          }
           const onMessage = function (event) {
             const type = event.data && event.data.type;
-            if (type === "detached-opened" || type === "detached-alive") {
+            if (type === "detached-opened") {
+              // 新开（或重新加载）的独立页：重新建立会话。
+              ignoreHeartbeats = false;
               lastAlive = Date.now();
-              if (!detachedOpen) { detachedOpen = true; setOpen(false); }
+              detachAlive = true;
+              setDetachUnknown(false);
+              if (!userMain) autoSetOpen(false);
+            } else if (type === "detached-alive") {
+              if (ignoreHeartbeats) return;   // 已判定离开的会话，残留心跳不再生效
+              lastAlive = Date.now();
+              detachAlive = true;
+              setDetachUnknown(false);
+              // 用户已经主动把面板拿回主窗口时，不再被心跳自动收起。
+              if (!userMain) autoSetOpen(false);
+            } else if (type === "detached-return") {
+              // 用户在独立窗口点了「返回主窗口」：明确意图，不等句柄核实。
+              onDetachedGone();
             } else if (type === "detached-closed") {
-              detachedOpen = false;
-              setOpen(true);
+              // 页面卸载。有句柄时以句柄为准：页面可能只是刷新/跳转，窗口并没有关。
+              if (handleBacked && pruneDetachedHandles() > 0) verifyClosedByHandle();
+              else onDetachedGone();
             }
           };
           channel.addEventListener("message", onMessage);
           const watchdog = setInterval(function () {
-            if (detachedOpen && Date.now() - lastAlive > 8000) {
-              detachedOpen = false;
-              setOpen(true);
+            const open = pruneDetachedHandles();
+            if (open > 0) {
+              // 句柄在：窗口确实还开着，心跳超时不代表关闭。
+              if (detachUnknown) setDetachUnknown(false);
+              return;
+            }
+            if (handleBacked) {
+              // 句柄从有到无：窗口被真实关闭（或崩溃），不依赖心跳。
+              onDetachedGone();
+              return;
+            }
+            if (detachAlive && Date.now() - lastAlive > HEARTBEAT_TIMEOUT_MS) {
+              // 没有句柄可核实、且心跳超时：只标「未知」，不弹回面板。
+              detachAlive = false;
+              setDetachUnknown(true);
             }
           }, 1000);
           return () => {
             channel.removeEventListener("message", onMessage);
             clearInterval(watchdog);
+            if (closeCheck) clearTimeout(closeCheck);
           };
         }, "dsh-claude-code-web: detached window channel");
       }
@@ -3652,8 +3777,9 @@ body[data-ds-dark-theme] .ccw-toggle { --ccw-toggle-accent:#E08A6D; --ccw-toggle
       // /claude/ 的普通独立页不广播，避免误把主窗口面板收起。
       if (IS_DETACHED_WINDOW) {
         detachBroadcast("detached-opened");
-        const alive = setInterval(function () { detachBroadcast("detached-alive"); }, 2000);
-        const onLeave = function () { clearInterval(alive); broadcastDetachedClosed(); };
+        stopDetachHeartbeat();
+        detachAliveTimer = setInterval(function () { detachBroadcast("detached-alive"); }, 2000);
+        const onLeave = function () { stopDetachHeartbeat(); broadcastDetachedClosed(); };
         window.addEventListener("beforeunload", onLeave);
         window.addEventListener("pagehide", onLeave);
       }

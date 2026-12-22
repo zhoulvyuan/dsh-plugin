@@ -2,6 +2,35 @@
 
 本文件记录 `dsh-plugin` 各发布版本的变更。版本号对应 Git 标签，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/)。
 
+## [v0.2.1] - 2026-12-22
+
+本次是 v0.2.0 之后的修订发布：补齐对 DSH Desktop（ZSpace 桌面客户端）的适配，新增工作模式 / 推理程度选择与 Bash 自动批复，并修复独立窗口心跳超时把面板误弹回主窗口的问题。
+
+### 新增（Features）
+
+- **dsh-claude-code-web：支持 DSH Desktop 客户端**
+  - `dsh.client` 声明 `immediately: true` 与 `inject`（ui-renderer / ui-sidebar / ui-layout），客户端入口在桌面壳内正常注入。
+  - 桌面壳拒绝应用内 `window.open` 时，「在独立窗口打开」回退到宿主半部新增的 `POST /claude/api/open-detached`：按请求 Host 构造 `http://127.0.0.1:…/claude/?ccwDetached=1` 交系统默认浏览器打开（`open` / `cmd /c start` / `xdg-open`），Host 必须是 loopback；日志写入 `~/.claude-code-web/open-detached.log`。
+  - 新增 `CCW_ALLOW_LOOPBACK_ONLY=1` 开关（默认关）：打开后 `/claude/*` 放宽为仅插件自身的 loopback 校验，供系统浏览器里的独立页使用；默认行为不变，仍叠加宿主 `connection` 鉴权。
+- **dsh-claude-code-web：工作模式与推理程度选择**
+  - 输入区新增工作模式下拉：Manual（默认，`default`）/ Edit automatically（`acceptEdits`）/ Plan（`plan`）/ Auto（`auto`），映射 SDK `permissionMode`；与沙箱三档（仅可查看 / 工作区内修改 / 完全权限）是两个独立维度。
+  - 新增推理程度下拉：默认 / 低 / 中 / 高 / 极高 / 最大，映射 SDK `effort`（非空才传，默认沿用模型默认档）。
+  - 两者都是 query 创建期参数，切换后在下一次发送时重建 query 生效；默认 Manual 档行为与旧版一致（`permissionMode: 'default'`）。
+  - `canUseTool` 按工作模式判定：Plan 拒绝写类工具，acceptEdits 放行写类工具，Auto 交回 CLI 分类器并只保留 Bash 策略。
+- **dsh-claude-code-web：Bash 自动批复策略**
+  - 新增 `CCW_AUTO_ALLOW_BASH`：`safe`（默认，仅放行无管道/重定向/串联的只读白名单命令，git 仅只读子命令）/ `all`（Bash 全部自动执行）/ `off`（一律询问）；只在 Auto 档生效。
+
+### 修复（Fixes）
+
+- **dsh-claude-code-web：独立窗口失去焦点/被遮挡时，心跳超时会把工作台面板误弹回主窗口并覆盖 ZSpace**
+  - 根因：主窗口以 8 秒心跳超时判定独立窗口已关闭，超时即 `setOpen(true)` 弹回面板；独立窗口页面的定时器在窗口被遮挡、最小化或切到其它空间时会被节流/冻结，心跳停发即误判。
+  - 修复（`lib/client.js`）：
+    - 存活判定优先使用 `window.open` 返回的窗口句柄（`handle.closed`，与页面定时器无关）；句柄从有到无才把面板还回主窗口。
+    - 没有句柄（系统浏览器兜底路径）时，心跳超时只把状态标成「未知」，不再自动弹回面板；侧边栏入口显示不打扰的角标与提示，由用户决定是否把工作台拿回主窗口。
+    - 尊重用户意图：用户主动把面板拿回主窗口后不再被心跳自动收起；用户自己关掉的面板不再被自动弹回。
+    - 「返回主窗口」新增 `detached-return` 明确信号，即使桌面壳拒绝 `window.close()` 也立即还回面板，并停掉独立页心跳。
+  - 验证：自带测试 18/18 通过；独立窗口状态机 7 个场景通过（心跳超时不弹回、句柄判定关闭、用户意图保持、页面卸载但窗口仍在、返回主窗口立即还回、离开后新开窗口重建会话等）。
+
 ## [v0.2.0] - 2026-11-26
 
 本次是 v0.1.3 之后的第一次发布：新增三档权限模式与待确认事项（AskUserQuestion）问答链路，并把下行传输从 WebSocket 换成认证同源 HTTP 长轮询，以适配托管 / 桌面 DSH 环境。
@@ -169,6 +198,8 @@
 - **dsh-md-workspace**：Markdown 工作区插件，内置自包含的 mermaid 渲染、更安全的 URL scheme 过滤与图片净化。
 - **dsh-updchk**：插件更新检查。
 
+[v0.2.1]: https://github.com/zhoulvyuan/dsh-plugin/compare/v0.2.0...v0.2.1
+[v0.2.0]: https://github.com/zhoulvyuan/dsh-plugin/compare/v0.1.3...v0.2.0
 [v0.1.3]: https://github.com/zhoulvyuan/dsh-plugin/compare/v0.1.2...v0.1.3
 [v0.1.2]: https://github.com/zhoulvyuan/dsh-plugin/compare/v0.1.1...v0.1.2
 [v0.1.1]: https://github.com/zhoulvyuan/dsh-plugin/compare/v0.1.0...v0.1.1
